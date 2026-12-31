@@ -18,6 +18,7 @@ import (
 	"github.com/cooperspencer/gickup/azureblob"
 	"github.com/cooperspencer/gickup/bitbucket"
 	"github.com/cooperspencer/gickup/frg"
+	"github.com/cooperspencer/gickup/gitcmd"
 	"github.com/cooperspencer/gickup/gitea"
 	"github.com/cooperspencer/gickup/github"
 	"github.com/cooperspencer/gickup/gitlab"
@@ -34,6 +35,7 @@ import (
 	"github.com/cooperspencer/gickup/opengist"
 	"github.com/cooperspencer/gickup/radicle"
 	"github.com/cooperspencer/gickup/s3"
+	"github.com/cooperspencer/gickup/slowlink"
 	"github.com/cooperspencer/gickup/sourcehut"
 	"github.com/cooperspencer/gickup/types"
 	"github.com/cooperspencer/gickup/webdav"
@@ -935,6 +937,19 @@ func backup(repos []types.Repo, conf *types.Conf) {
 
 				if !cli.Dry {
 					func() {
+						if d.SlowLink != nil {
+							if err := slowLinkToGithub(d, r); err != nil {
+								log.Error().
+									Str("stage", "slowlink").
+									Str("url", r.URL).
+									Msg(err.Error())
+								return
+							}
+							prometheus.RepoTime.WithLabelValues(r.Hoster, r.Name, r.Owner, "github", destURL).Set(time.Since(repotime).Seconds())
+							status = 1
+							return
+						}
+
 						tempdir, err := os.MkdirTemp(os.TempDir(), fmt.Sprintf("github-%x", repotime))
 						if err != nil {
 							log.Error().
@@ -1815,4 +1830,25 @@ func logNextRun(conf *types.Conf) {
 			Str("cron", conf.Cron).
 			Msg("Next cron run")
 	}
+}
+
+func slowLinkToGithub(d types.GenRepo, r types.Repo) error {
+	cloneurl, token, err := github.GetOrCreate(d, r)
+	if err != nil {
+		return err
+	}
+	source := &gitcmd.Auth{Username: "oauth2", Password: r.Token}
+	if r.Token == "" {
+		source = &gitcmd.Auth{Username: r.Origin.Username, Password: r.Origin.Password}
+	}
+	return slowlink.Mirror(slowlink.Options{
+		SlowLink:    *d.SlowLink,
+		Source:      slowlink.Remote{URL: r.URL, Auth: source},
+		Destination: slowlink.Remote{URL: cloneurl, Auth: &gitcmd.Auth{Username: "x-access-token", Password: token}},
+		LFS:         r.Origin.LFS,
+		Force:       d.Force,
+		SetDefault: func(branch string) error {
+			return github.SetDefaultBranch(d, r, branch)
+		},
+	})
 }

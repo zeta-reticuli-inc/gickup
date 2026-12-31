@@ -1,0 +1,296 @@
+// Package slowlink mirrors a repository over a slow or unreliable uplink.
+//
+// It keeps a bare cache between runs, sends the default branch's history in
+// small batches so an interrupted run resumes where it stopped, uploads LFS
+// objects first, and never applies a total timeout to a transfer.
+package slowlink
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cooperspencer/gickup/gitcmd"
+	"github.com/cooperspencer/gickup/types"
+	"github.com/rs/zerolog/log"
+)
+
+// StagingRef holds partially uploaded history until the real branch can be set.
+const StagingRef = "refs/heads/slowlink-staging"
+
+// Remote is one end of a mirror.
+type Remote struct {
+	URL  string
+	Auth *gitcmd.Auth
+}
+
+// Options describes one mirror run.
+type Options struct {
+	types.SlowLink
+	Source      Remote
+	Destination Remote
+	LFS         bool
+	Force       bool
+	// SetDefault, if set, makes branch the destination's default branch.
+	SetDefault func(branch string) error
+}
+
+var locks sync.Map
+
+type run struct {
+	o     Options
+	dir   string
+	proxy string
+	retry time.Duration
+}
+
+func (r *run) git(auth *gitcmd.Auth, viaProxy bool, args ...string) (string, error) {
+	stall := r.o.StallSeconds
+	if stall <= 0 {
+		stall = 600
+	}
+	full := append([]string{"-C", r.dir, "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=" + strconv.Itoa(stall)}, args...)
+	cmd := gitcmd.GitCmd{CMD: "git"}.Command(context.Background(), auth, full...)
+	if viaProxy && r.proxy != "" {
+		if cmd.Env == nil {
+			cmd.Env = os.Environ()
+		}
+		cmd.Env = append(cmd.Env, "https_proxy="+r.proxy, "HTTPS_PROXY="+r.proxy, "NO_PROXY=", "no_proxy=")
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		msg := err.Error()
+		if stderr := exitStderr(err); stderr != "" {
+			msg = stderr
+		}
+		if auth != nil && auth.Password != "" {
+			msg = strings.ReplaceAll(msg, auth.Password, "***")
+		}
+		return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(msg))
+	}
+	return string(out), nil
+}
+
+func (r *run) push(args ...string) error {
+	var err error
+	for attempt := 1; attempt <= 3; attempt++ {
+		full := append([]string{"push", "--quiet", "destination"}, args...)
+		if _, err = r.git(r.o.Destination.Auth, true, full...); err == nil {
+			return nil
+		}
+		if strings.Contains(err.Error(), "rejected") {
+			return err // retrying a refused update cannot help
+		}
+		time.Sleep(time.Duration(attempt) * r.retry)
+	}
+	return err
+}
+
+func (r *run) refs(remote string, auth *gitcmd.Auth, viaProxy bool) (map[string]string, error) {
+	out, err := r.git(auth, viaProxy, "ls-remote", "--heads", "--tags", "--refs", remote)
+	if err != nil {
+		return nil, err
+	}
+	refs := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if sha, ref, ok := strings.Cut(line, "\t"); ok {
+			refs[ref] = sha
+		}
+	}
+	return refs, nil
+}
+
+func (r *run) defaultBranch() (string, error) {
+	out, err := r.git(r.o.Source.Auth, false, "ls-remote", "--symref", "source", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	line, _, _ := strings.Cut(out, "\n")
+	ref, _, ok := strings.Cut(strings.TrimPrefix(line, "ref: "), "\t")
+	if !ok || !strings.HasPrefix(ref, "refs/heads/") {
+		return "", errors.New("source has no default branch")
+	}
+	return ref, nil
+}
+
+// missing lists the first-parent commits of ref the destination does not have.
+func (r *run) missing(ref string, have map[string]string) ([]string, error) {
+	args := []string{"rev-list", "--first-parent", "--reverse", ref}
+	for _, sha := range have {
+		if _, err := r.git(nil, false, "cat-file", "-e", sha+"^{commit}"); err == nil {
+			args = append(args, "^"+sha)
+		}
+	}
+	out, err := r.git(nil, false, args...)
+	return strings.Fields(out), err
+}
+
+// wanted reports whether a branch passes the configured filters. Tags and the
+// default branch are always mirrored. A trailing * matches any suffix.
+func (r *run) wanted(ref string) bool {
+	name, isBranch := strings.CutPrefix(ref, "refs/heads/")
+	if !isBranch {
+		return true
+	}
+	if matches(r.o.ExcludeBranches, name) {
+		return false
+	}
+	return len(r.o.Branches) == 0 || matches(r.o.Branches, name)
+}
+
+func matches(patterns []string, name string) bool {
+	for _, pattern := range patterns {
+		prefix, wildcard := strings.CutSuffix(pattern, "*")
+		if name == pattern || (wildcard && strings.HasPrefix(name, prefix)) {
+			return true
+		}
+	}
+	return false
+}
+
+// Mirror makes the destination's branches and tags match the source.
+func Mirror(o Options) error {
+	if o.CacheDir == "" {
+		return errors.New("slowlink.cachedir is required")
+	}
+	r := &run{o: o, retry: 30 * time.Second}
+	r.dir = filepath.Join(o.CacheDir, fmt.Sprintf("%x.git", sha256.Sum256([]byte(o.Source.URL+"\x00"+o.Destination.URL))))
+	lock, _ := locks.LoadOrStore(r.dir, &sync.Mutex{})
+	mutex := lock.(*sync.Mutex)
+	if !mutex.TryLock() {
+		log.Info().Str("stage", "slowlink").Msg("previous run is still uploading, skipping")
+		return nil
+	}
+	defer mutex.Unlock()
+
+	if err := os.MkdirAll(r.dir, 0o700); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(r.dir, "HEAD")); err != nil {
+		for _, args := range [][]string{{"init", "--bare", "--quiet"}, {"remote", "add", "source", o.Source.URL}, {"remote", "add", "destination", o.Destination.URL}} {
+			if _, err := r.git(nil, false, args...); err != nil {
+				return err
+			}
+		}
+	}
+	if o.RateLimitKBps > 0 || o.LowPriority {
+		url, stop, err := startProxy(o.RateLimitKBps*1024, o.LowPriority)
+		if err != nil {
+			return err
+		}
+		defer stop()
+		r.proxy = url
+	}
+	return r.mirror()
+}
+
+func (r *run) mirror() error {
+	if _, err := r.git(r.o.Source.Auth, false, "fetch", "--quiet", "--prune", "source", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"); err != nil {
+		return err
+	}
+	want, err := r.refs("source", r.o.Source.Auth, false)
+	if err != nil {
+		return err
+	}
+	if len(want) == 0 {
+		return nil // never treat an empty source as "delete everything"
+	}
+	if r.o.LFS {
+		if _, err := r.git(r.o.Source.Auth, false, "lfs", "fetch", "--all", "source"); err != nil {
+			return err
+		}
+		if _, err := r.git(r.o.Destination.Auth, true, "lfs", "push", "--all", "destination"); err != nil {
+			return err
+		}
+	}
+	have, err := r.refs("destination", r.o.Destination.Auth, true)
+	if err != nil {
+		return err
+	}
+	head, err := r.defaultBranch()
+	if err != nil {
+		return err
+	}
+
+	spec := func(ref, sha string) string {
+		if r.o.Force {
+			return "+" + sha + ":" + ref
+		}
+		return sha + ":" + ref
+	}
+	var failures []error
+
+	if sha := want[head]; sha != "" && have[head] != sha {
+		batch := r.o.BatchCommits
+		if batch <= 0 {
+			batch = 25
+		}
+		commits, err := r.missing(head, have)
+		if err != nil {
+			return err
+		}
+		for i := batch - 1; i < len(commits)-1; i += batch {
+			// The staging ref is ours, so it may always be overwritten.
+			if err := r.push("+" + commits[i] + ":" + StagingRef); err != nil {
+				return err
+			}
+			have[StagingRef] = commits[i]
+			log.Info().Str("stage", "slowlink").Msgf("uploaded %d of %d commits of %s", i+1, len(commits), head)
+		}
+		if err := r.push(spec(head, sha)); err != nil {
+			failures = append(failures, err)
+		} else {
+			have[head] = sha
+		}
+	}
+
+	// All changed refs go in one push: one negotiation and one pack, so shared
+	// objects cross the uplink once. git reports each refused ref separately.
+	var specs []string
+	for ref, sha := range want {
+		if ref != head && ref != StagingRef && have[ref] != sha && r.wanted(ref) {
+			specs = append(specs, spec(ref, sha))
+		}
+	}
+	sort.Strings(specs)
+	if len(specs) > 0 {
+		if err := r.push(specs...); err != nil {
+			failures = append(failures, err)
+		}
+	}
+
+	if r.o.SetDefault != nil && have[head] != "" {
+		if err := r.o.SetDefault(strings.TrimPrefix(head, "refs/heads/")); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	// Staging is only dropped once the default branch holds the history.
+	if _, staged := have[StagingRef]; staged && have[head] == want[head] {
+		if err := r.push(":" + StagingRef); err != nil {
+			failures = append(failures, err)
+		}
+	}
+	if r.o.Prune {
+		var deletes []string
+		for ref := range have {
+			if _, ok := want[ref]; (!ok || !r.wanted(ref)) && ref != StagingRef && ref != head {
+				deletes = append(deletes, ":"+ref)
+			}
+		}
+		sort.Strings(deletes)
+		if len(deletes) > 0 {
+			if err := r.push(deletes...); err != nil {
+				failures = append(failures, err)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}

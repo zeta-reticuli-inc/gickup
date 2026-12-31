@@ -1,0 +1,31 @@
+# Runs without third-party actions, so it works where only approved actions are allowed.
+name: slowlink
+on:
+  push:
+    branches: [feat/slowlink]
+permissions:
+  contents: read
+  packages: write
+jobs:
+  test-and-image:
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Fetch source
+        run: |
+          git init -q .
+          git -c "http.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)" \
+            fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Test
+        run: |
+          gofmt -l . | tee /tmp/fmt; test ! -s /tmp/fmt
+          go vet ./...
+          go test ./...
+      - name: Build and publish image
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker build --target rootless -t "$IMAGE:slowlink-${GITHUB_SHA::12}" .
+          docker push "$IMAGE:slowlink-${GITHUB_SHA::12}"

@@ -170,3 +170,24 @@ The mirroring to Gitlab doesn't work, or at least I can't test it properly becau
 - Additional VCS
   - [GitBucket](https://gitbucket.github.io/)
 - Add minio as a destination
+
+## Slow uplinks
+
+Add `slowlink` to a GitHub destination to mirror over a slow or throttled connection (HTTPS only):
+
+```yaml
+destination:
+  github:
+    - token_file: /secrets/github-token
+      organization: my-org
+      slowlink:
+        cachedir: /cache          # keep on persistent storage
+        ratelimitkbps: 8          # upload cap, 0 for none
+        lowpriority: true         # DSCP CS1, only effective if the router honours it
+        batchcommits: 25          # history is uploaded in resumable steps of this size
+        stallseconds: 600         # give up only after this long without progress
+        excludebranches: ["mq/*"]
+        prune: true               # delete destination branches and tags gone from the source
+```
+
+History is staged on `slowlink-staging` and the default branch is updated once it is complete.

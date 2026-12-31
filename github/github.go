@@ -587,3 +587,21 @@ func GetIssues(repo *github.Repository, client *github.Client, conf types.GenRep
 	}
 	return issues
 }
+
+// SetDefaultBranch makes branch the default branch of the destination repository.
+func SetDefaultBranch(destination types.GenRepo, repo types.Repo, branch string) error {
+	client, _, err := newGithubClient(context.TODO(), destination)
+	if err != nil {
+		return err
+	}
+	owner := destination.Organization
+	if owner == "" {
+		user, _, err := client.Users.Get(context.TODO(), "")
+		if err != nil {
+			return err
+		}
+		owner = user.GetLogin()
+	}
+	_, _, err = client.Repositories.Edit(context.TODO(), owner, repo.Name, &github.Repository{DefaultBranch: github.String(branch)})
+	return err
+}

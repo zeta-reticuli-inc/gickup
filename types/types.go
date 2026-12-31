@@ -300,6 +300,7 @@ type GenRepo struct {
 	Visibility        Visibility `yaml:"visibility"`
 	Filter            Filter     `yaml:"filter"`
 	Force             bool       `yaml:"force"`
+	SlowLink          *SlowLink  `yaml:"slowlink"`
 	Contributed       bool       `yaml:"contributed"`
 	MirrorInterval    string     `yaml:"mirrorinterval"`
 	LFS               bool       `yaml:"lfs"`
@@ -323,6 +324,19 @@ type Visibility struct {
 }
 
 // Filter struct
+// SlowLink configures mirroring over a slow uplink.
+type SlowLink struct {
+	CacheDir      string `yaml:"cachedir"`
+	BatchCommits  int    `yaml:"batchcommits"`
+	RateLimitKBps int    `yaml:"ratelimitkbps"`
+	LowPriority   bool   `yaml:"lowpriority"`
+	StallSeconds  int    `yaml:"stallseconds"`
+	Prune         bool   `yaml:"prune"`
+	// Branches and ExcludeBranches limit which branches are mirrored.
+	Branches        []string `yaml:"branches"`
+	ExcludeBranches []string `yaml:"excludebranches"`
+}
+
 type Filter struct {
 	LastActivityString   string `yaml:"lastactivity"`
 	LastActivityDuration time.Duration
