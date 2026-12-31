@@ -1,6 +1,7 @@
 package slowlink
 
 import (
+	"crypto/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +32,7 @@ func setup(t *testing.T) (src, dst string, o Options) {
 	}
 	sh(t, src, "branch", "side", "HEAD~3")
 	return src, dst, Options{
-		SlowLink:    types.SlowLink{CacheDir: t.TempDir(), BatchCommits: 3},
+		SlowLink:    types.SlowLink{CacheDir: t.TempDir(), ChunkKB: 1},
 		Source:      Remote{URL: src},
 		Destination: Remote{URL: dst},
 	}
@@ -90,6 +91,34 @@ func TestMirrorBranchFilter(t *testing.T) {
 	}
 	if got := refs(t, dst); strings.Contains(got, "side") || !strings.Contains(got, "refs/heads/main") {
 		t.Fatalf("unexpected refs:\n%s", got)
+	}
+}
+
+// A host that refuses large requests must still receive one large commit.
+func TestMirrorSplitsAnOversizedCommit(t *testing.T) {
+	src, dst, o := setup(t)
+	for i := range 8 {
+		data := make([]byte, 20*1024)
+		if _, err := rand.Read(data); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(src, "file"+strconv.Itoa(i)), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sh(t, src, "add", ".")
+	sh(t, src, "commit", "--quiet", "-m", "big")
+	o.ChunkKB = 45
+	hook := "#!/bin/sh\nn=$(find \"$GIT_QUARANTINE_PATH\" -type f -exec cat {} + | wc -c)\n[ \"$n\" -lt 80000 ] || { echo too big $n; exit 1; }\n"
+	if err := os.WriteFile(filepath.Join(dst, "hooks", "pre-receive"), []byte(hook), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, dst, "config", "core.hooksPath", filepath.Join(dst, "hooks"))
+	if err := Mirror(o); err != nil {
+		t.Fatal(err)
+	}
+	if refs(t, src) != refs(t, dst) {
+		t.Fatalf("differs:\n%s\n%s", refs(t, src), refs(t, dst))
 	}
 }
 

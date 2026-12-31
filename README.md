@@ -184,7 +184,7 @@ destination:
         cachedir: /cache          # keep on persistent storage
         ratelimitkbps: 8          # upload cap, 0 for none
         lowpriority: true         # DSCP CS1, only effective if the router honours it
-        batchcommits: 25          # history is uploaded in resumable steps of this size
+        chunkkb: 2048             # most one push carries; big changes send their files ahead
         stallseconds: 600         # give up only after this long without progress
         excludebranches: ["mq/*"]
         prune: true               # delete destination branches and tags gone from the source

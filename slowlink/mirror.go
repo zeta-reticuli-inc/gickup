@@ -52,6 +52,8 @@ type run struct {
 	retry time.Duration
 }
 
+func (r *run) ctx() context.Context { return context.Background() }
+
 func (r *run) git(auth *gitcmd.Auth, viaProxy bool, args ...string) (string, error) {
 	stall := r.o.StallSeconds
 	if stall <= 0 {
@@ -60,9 +62,11 @@ func (r *run) git(auth *gitcmd.Auth, viaProxy bool, args ...string) (string, err
 	full := append([]string{"-C", r.dir,
 		"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=" + strconv.Itoa(stall),
 		// Parallel or impatient LFS uploads time out on a thin link.
+		"-c", "pack.useSparse=false", // exclude files already sent ahead
+		"-c", "lfs.locksverify=false",
 		"-c", "lfs.concurrenttransfers=1", "-c", "lfs.activitytimeout=" + strconv.Itoa(stall),
 	}, args...)
-	cmd := gitcmd.GitCmd{CMD: "git"}.Command(context.Background(), auth, full...)
+	cmd := gitcmd.GitCmd{CMD: "git"}.Command(r.ctx(), auth, full...)
 	if viaProxy && r.proxy != "" {
 		if cmd.Env == nil {
 			cmd.Env = os.Environ()
@@ -233,21 +237,12 @@ func (r *run) mirror() error {
 	var failures []error
 
 	if sha := want[head]; sha != "" && have[head] != sha {
-		batch := r.o.BatchCommits
-		if batch <= 0 {
-			batch = 25
-		}
 		commits, err := r.missing(head, have)
 		if err != nil {
 			return err
 		}
-		for i := batch - 1; i < len(commits)-1; i += batch {
-			// The staging ref is ours, so it may always be overwritten.
-			if err := r.push("+" + commits[i] + ":" + StagingRef); err != nil {
-				return err
-			}
-			have[StagingRef] = commits[i]
-			log.Info().Str("stage", "slowlink").Msgf("uploaded %d of %d commits of %s", i+1, len(commits), head)
+		if err := r.sendHistory(head, commits, have); err != nil {
+			return err
 		}
 		if err := r.push(spec(head, sha)); err != nil {
 			failures = append(failures, err)
@@ -267,7 +262,12 @@ func (r *run) mirror() error {
 	sort.Strings(specs)
 	if len(specs) > 0 {
 		if err := r.push(specs...); err != nil {
-			failures = append(failures, err)
+			// Too big for one request: send what still differs ref by ref.
+			for _, one := range specs {
+				if err := r.push(one); err != nil {
+					failures = append(failures, err)
+				}
+			}
 		}
 	}
 
@@ -276,16 +276,25 @@ func (r *run) mirror() error {
 			failures = append(failures, err)
 		}
 	}
-	// Staging is only dropped once the default branch holds the history.
-	if _, staged := have[StagingRef]; staged && have[head] == want[head] {
-		if err := r.push(":" + StagingRef); err != nil {
-			failures = append(failures, err)
+	// Staging refs are only dropped once the default branch holds the history.
+	if have[head] == want[head] {
+		remote, err := r.refs("destination", r.o.Destination.Auth, true)
+		if err != nil {
+			return err
+		}
+		for _, ref := range []string{StagingRef, BlobsRef} {
+			if _, ok := remote[ref]; ok {
+				if err := r.push(":" + ref); err != nil {
+					failures = append(failures, err)
+				}
+			}
+			delete(have, ref)
 		}
 	}
 	if r.o.Prune {
 		var deletes []string
 		for ref := range have {
-			if _, ok := want[ref]; (!ok || !r.wanted(ref)) && ref != StagingRef && ref != head {
+			if _, ok := want[ref]; (!ok || !r.wanted(ref)) && ref != StagingRef && ref != BlobsRef && ref != head {
 				deletes = append(deletes, ":"+ref)
 			}
 		}

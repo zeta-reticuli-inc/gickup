@@ -327,7 +327,7 @@ type Visibility struct {
 // SlowLink configures mirroring over a slow uplink.
 type SlowLink struct {
 	CacheDir      string `yaml:"cachedir"`
-	BatchCommits  int    `yaml:"batchcommits"`
+	ChunkKB       int    `yaml:"chunkkb"` // most one push carries, default 2048
 	RateLimitKBps int    `yaml:"ratelimitkbps"`
 	LowPriority   bool   `yaml:"lowpriority"`
 	StallSeconds  int    `yaml:"stallseconds"`
