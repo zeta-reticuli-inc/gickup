@@ -15,7 +15,7 @@ RUN go get -d -v ./...
 RUN CGO_ENABLED=0 go build -a -installsuffix cgo -o gickup .
 
 # Use alpine as production environment -> Small builds
-FROM alpine:3.20 AS base
+FROM alpine:3.24 AS base
 RUN apk add -U --no-cache ca-certificates tzdata git git-lfs openssh
 RUN git lfs install --system
 
