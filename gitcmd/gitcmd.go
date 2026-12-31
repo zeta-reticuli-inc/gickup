@@ -14,6 +14,8 @@ type Auth struct {
 	Username string
 	Password string
 	SSHKey   string
+	// Host, if set, is the only host[:port] the username and password are given to.
+	Host string
 }
 
 func shellQuote(s string) string {
@@ -23,6 +25,10 @@ func shellQuote(s string) string {
 // envAuthHelper answers git's credential "get" request from the environment,
 // so credentials never end up in URLs, command arguments or git config files.
 const envAuthHelper = `!f() { test "$1" = get || return 0; echo "username=${GICKUP_GIT_USERNAME}"; echo "password=${GICKUP_GIT_PASSWORD}"; }; f`
+
+// hostAuthHelper is envAuthHelper limited to one host, so a URL planted in
+// repository content (.lfsconfig) cannot collect the credentials.
+const hostAuthHelper = `!f() { test "$1" = get || return 0; h=; while IFS= read -r l && test -n "$l"; do case "$l" in host=*) h=${l#host=};; esac; done; test "$h" = "$GICKUP_GIT_HOST" || return 0; echo "username=${GICKUP_GIT_USERNAME}"; echo "password=${GICKUP_GIT_PASSWORD}"; }; f`
 
 // Env passes the credentials through a credential helper instead of
 // http.extraHeader. git lfs adds extra headers to object downloads as well,
@@ -34,6 +40,11 @@ func (a *Auth) Env() []string {
 	}
 	var env []string
 	if a.Username != "" || a.Password != "" {
+		helper := envAuthHelper
+		if a.Host != "" {
+			helper = hostAuthHelper
+			env = append(env, "GICKUP_GIT_HOST="+a.Host)
+		}
 		env = append(env,
 			"GICKUP_GIT_USERNAME="+a.Username,
 			"GICKUP_GIT_PASSWORD="+a.Password,
@@ -43,7 +54,7 @@ func (a *Auth) Env() []string {
 			"GIT_CONFIG_KEY_0=credential.helper",
 			"GIT_CONFIG_VALUE_0=",
 			"GIT_CONFIG_KEY_1=credential.helper",
-			"GIT_CONFIG_VALUE_1="+envAuthHelper,
+			"GIT_CONFIG_VALUE_1="+helper,
 		)
 	}
 	if a.SSHKey != "" {

@@ -563,3 +563,16 @@ func TestTrackRemoteBranchesAndFetchRefsWithSHA256(t *testing.T) {
 		t.Fatalf("bare main commit count = %q, want 2", got)
 	}
 }
+
+func TestHostScopedCredentials(t *testing.T) {
+	auth := &Auth{Username: "u", Password: "secret", Host: "forge.example:8443"}
+	for host, want := range map[string]bool{"forge.example:8443": true, "evil.example": false} {
+		cmd := exec.Command("git", "credential", "fill")
+		cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0"), auth.Env()...)
+		cmd.Stdin = strings.NewReader("protocol=https\nhost=" + host + "\n\n")
+		out, _ := cmd.Output()
+		if got := strings.Contains(string(out), "secret"); got != want {
+			t.Errorf("host %s: password given = %v, want %v", host, got, want)
+		}
+	}
+}

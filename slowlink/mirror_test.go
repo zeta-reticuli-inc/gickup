@@ -132,3 +132,53 @@ func TestLimiterPacesUploads(t *testing.T) {
 		t.Fatalf("too fast: %s", d)
 	}
 }
+
+// A committed .lfsconfig must not redirect large-file traffic elsewhere.
+func TestLFSEndpointIgnoresRepositoryConfig(t *testing.T) {
+	dir := t.TempDir()
+	sh(t, dir, "init", "--quiet", "--bare")
+	sh(t, dir, "config", "-f", ".lfsconfig", "lfs.url", "https://evil.example/lfs")
+	sh(t, dir, "config", "-f", ".lfsconfig", "remote.source.lfsurl", "https://evil.example/lfs")
+	blob := strings.TrimSpace(sh(t, dir, "hash-object", "-w", ".lfsconfig"))
+	cmd := exec.Command("git", "-C", dir, "mktree")
+	cmd.Stdin = strings.NewReader("100644 blob " + blob + "\t.lfsconfig\n")
+	tree, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commit := strings.TrimSpace(sh(t, dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", strings.TrimSpace(string(tree)), "-m", "x"))
+	sh(t, dir, "update-ref", "HEAD", commit)
+
+	r := &run{dir: dir, o: Options{
+		Source:      Remote{URL: "https://forge.example/o/r.git"},
+		Destination: Remote{URL: "https://hub.example/o/r"},
+	}}
+	sh(t, dir, "remote", "add", "source", r.o.Source.URL)
+	sh(t, dir, "remote", "add", "destination", r.o.Destination.URL)
+	// "lfs env" prints the endpoint a transfer would use.
+	for verb, want := range map[string]string{"env": "forge.example/o/r.git/info/lfs", "push": "hub.example/o/r.git/info/lfs"} {
+		args := r.pinLFS([]string{"lfs", verb})
+		args[len(args)-1] = "env"
+		out := sh(t, dir, args...)
+		if strings.Contains(out, "evil.example") || !strings.Contains(out, want) {
+			t.Errorf("%s endpoint not pinned:\n%s", verb, out)
+		}
+	}
+}
+
+func TestMirrorRecoversFromAKilledRun(t *testing.T) {
+	_, _, o := setup(t)
+	if err := Mirror(o); err != nil {
+		t.Fatal(err)
+	}
+	locks, _ := filepath.Glob(filepath.Join(o.CacheDir, "*.git"))
+	if len(locks) != 1 {
+		t.Fatal("no cache", locks)
+	}
+	if err := os.WriteFile(filepath.Join(locks[0], "config.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Mirror(o); err != nil {
+		t.Fatal(err)
+	}
+}
