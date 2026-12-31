@@ -57,7 +57,11 @@ func (r *run) git(auth *gitcmd.Auth, viaProxy bool, args ...string) (string, err
 	if stall <= 0 {
 		stall = 600
 	}
-	full := append([]string{"-C", r.dir, "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=" + strconv.Itoa(stall)}, args...)
+	full := append([]string{"-C", r.dir,
+		"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=" + strconv.Itoa(stall),
+		// Parallel or impatient LFS uploads time out on a thin link.
+		"-c", "lfs.concurrenttransfers=1", "-c", "lfs.activitytimeout=" + strconv.Itoa(stall),
+	}, args...)
 	cmd := gitcmd.GitCmd{CMD: "git"}.Command(context.Background(), auth, full...)
 	if viaProxy && r.proxy != "" {
 		if cmd.Env == nil {
