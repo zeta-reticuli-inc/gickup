@@ -289,6 +289,18 @@ func Get(conf *types.Conf) ([]types.Repo, bool) {
 		}
 		languages := types.GetMap(repo.Filter.Languages)
 
+		// A named repository that is no longer listed (renamed, access lost)
+		// must fail the run, not silently drop out of the backup.
+		listed := map[string]bool{}
+		for _, r := range gitearepos {
+			listed[r.Name] = true
+		}
+		for _, name := range repo.Include {
+			if !listed[name] {
+				sub.Error().Str("repo", name).Msg("included repository was not found")
+			}
+		}
+
 		for _, r := range gitearepos {
 			sub.Debug().Str("repo-type", "user").Msg(r.HTMLURL)
 			if repo.Filter.ExcludeForks {

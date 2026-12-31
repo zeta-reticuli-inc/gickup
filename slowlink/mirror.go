@@ -10,6 +10,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -65,7 +67,7 @@ func (r *run) git(auth *gitcmd.Auth, viaProxy bool, args ...string) (string, err
 		"-c", "pack.useSparse=false", // exclude files already sent ahead
 		"-c", "lfs.locksverify=false",
 		"-c", "lfs.concurrenttransfers=1", "-c", "lfs.activitytimeout=" + strconv.Itoa(stall),
-	}, args...)
+	}, r.pinLFS(args)...)
 	cmd := gitcmd.GitCmd{CMD: "git"}.Command(r.ctx(), auth, full...)
 	if viaProxy && r.proxy != "" {
 		if cmd.Env == nil {
@@ -85,6 +87,39 @@ func (r *run) git(auth *gitcmd.Auth, viaProxy bool, args ...string) (string, err
 		return "", fmt.Errorf("git %s: %s", args[0], strings.TrimSpace(msg))
 	}
 	return string(out), nil
+}
+
+// pinLFS puts the large-file endpoints of an LFS command in the command line,
+// which outranks the .lfsconfig anyone who can push to the source may commit.
+func (r *run) pinLFS(args []string) []string {
+	if len(args) < 2 || args[0] != "lfs" {
+		return args
+	}
+	remote := r.o.Source
+	if args[1] == "push" {
+		remote = r.o.Destination
+	}
+	if !strings.HasPrefix(remote.URL, "http") {
+		return args // local path: no credentials to protect
+	}
+	endpoint := strings.TrimSuffix(strings.TrimSuffix(remote.URL, "/"), ".git") + ".git/info/lfs"
+	var pins []string
+	for _, key := range []string{"lfs.url", "lfs.pushurl",
+		"remote.source.lfsurl", "remote.source.lfspushurl",
+		"remote.destination.lfsurl", "remote.destination.lfspushurl"} {
+		pins = append(pins, "-c", key+"="+endpoint)
+	}
+	return append(pins, args...)
+}
+
+// scoped limits a remote's credentials to the host in its URL.
+func scoped(remote Remote) Remote {
+	if u, err := url.Parse(remote.URL); err == nil && remote.Auth != nil && u.Host != "" {
+		auth := *remote.Auth
+		auth.Host = u.Host
+		remote.Auth = &auth
+	}
+	return remote
 }
 
 func (r *run) push(args ...string) error {
@@ -164,11 +199,23 @@ func matches(patterns []string, name string) bool {
 	return false
 }
 
+// removeLocks deletes lock files left by a killed git. The caller is the only
+// user of the cache.
+func removeLocks(dir string) {
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, ".lock") {
+			_ = os.Remove(path)
+		}
+		return nil
+	})
+}
+
 // Mirror makes the destination's branches and tags match the source.
 func Mirror(o Options) error {
 	if o.CacheDir == "" {
 		return errors.New("slowlink.cachedir is required")
 	}
+	o.Source, o.Destination = scoped(o.Source), scoped(o.Destination)
 	r := &run{o: o, retry: 30 * time.Second}
 	r.dir = filepath.Join(o.CacheDir, fmt.Sprintf("%x.git", sha256.Sum256([]byte(o.Source.URL+"\x00"+o.Destination.URL))))
 	lock, _ := locks.LoadOrStore(r.dir, &sync.Mutex{})
@@ -182,20 +229,24 @@ func Mirror(o Options) error {
 	if err := os.MkdirAll(r.dir, 0o700); err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(r.dir, "HEAD")); err != nil {
-		for _, args := range [][]string{{"init", "--bare", "--quiet"}, {"remote", "add", "source", o.Source.URL}, {"remote", "add", "destination", o.Destination.URL}} {
-			if _, err := r.git(nil, false, args...); err != nil {
-				return err
-			}
+	// A killed run can leave lock files or a half-made cache; both must heal.
+	removeLocks(r.dir)
+	for _, args := range [][]string{
+		{"init", "--bare", "--quiet"},
+		{"config", "remote.source.url", o.Source.URL},
+		{"config", "remote.destination.url", o.Destination.URL},
+	} {
+		if _, err := r.git(nil, false, args...); err != nil {
+			return err
 		}
 	}
 	if o.RateLimitKBps > 0 || o.LowPriority {
-		url, stop, err := startProxy(o.RateLimitKBps*1024, o.LowPriority)
+		proxyURL, stop, err := startProxy(o.RateLimitKBps*1024, o.LowPriority)
 		if err != nil {
 			return err
 		}
 		defer stop()
-		r.proxy = url
+		r.proxy = proxyURL
 	}
 	return r.mirror()
 }
@@ -209,7 +260,8 @@ func (r *run) mirror() error {
 		return err
 	}
 	if len(want) == 0 {
-		return nil // never treat an empty source as "delete everything"
+		// Never treat an empty source as "delete everything", nor as success.
+		return errors.New("source has no branches or tags, nothing mirrored")
 	}
 	if r.o.LFS {
 		if _, err := r.git(r.o.Source.Auth, false, "lfs", "fetch", "--all", "source"); err != nil {
