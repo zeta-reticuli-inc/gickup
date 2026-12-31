@@ -26,11 +26,18 @@ jobs:
           gofmt -l . | tee /tmp/fmt; test ! -s /tmp/fmt
           go vet ./slowlink/...
           go test ./...
-      - name: Build and publish image
+      - name: Build image
+        run: |
+          docker build --target rootless --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$IMAGE:slowlink-${GITHUB_SHA::12}" .
+      - name: Scan image for critical vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --scanners vuln --severity CRITICAL --exit-code 1 "$IMAGE:slowlink-${GITHUB_SHA::12}"
+      - name: Publish image
         if: github.event_name == 'push'
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker build --target rootless --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$IMAGE:slowlink-${GITHUB_SHA::12}" .
           docker push "$IMAGE:slowlink-${GITHUB_SHA::12}"
       - name: Build static program
         if: github.event_name == 'push'
