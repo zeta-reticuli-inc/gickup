@@ -215,7 +215,7 @@ func (r *run) mirror() error {
 		if _, err := r.git(r.o.Source.Auth, false, "lfs", "fetch", "--all", "source"); err != nil {
 			return err
 		}
-		if _, err := r.git(r.o.Destination.Auth, true, "lfs", "push", "--all", "destination"); err != nil {
+		if err := r.pushLFS(); err != nil {
 			return err
 		}
 	}
