@@ -3,6 +3,8 @@ name: slowlink
 on:
   push:
     branches: [feat/slowlink]
+  pull_request:
+    branches: [feat/slowlink]
 permissions:
   contents: read
   packages: write
@@ -25,16 +27,19 @@ jobs:
           go vet ./slowlink/...
           go test ./...
       - name: Build and publish image
+        if: github.event_name == 'push'
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker build --target rootless --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" -t "$IMAGE:slowlink-${GITHUB_SHA::12}" .
           docker push "$IMAGE:slowlink-${GITHUB_SHA::12}"
       - name: Build static program
+        if: github.event_name == 'push'
         run: |
           mkdir out
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o out/gickup .
           (cd out && sha256sum gickup > gickup.sha256)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
         with:
           name: gickup-linux-amd64
           path: out/
